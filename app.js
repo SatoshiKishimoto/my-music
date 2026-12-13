@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v20';
+const APP_VERSION = 'v21';
 /* =========================================================
    My Music — iPhone向け 個人用 音楽・動画プレーヤー（PWA）
    ========================================================= */
@@ -133,7 +133,7 @@ function setNow(track) {
 }
 function updateMediaMeta(track) {
   if (!('mediaSession' in navigator)) return;
-  navigator.mediaSession.metadata = track ? new MediaMetadata({ title: track.title, artist: track.artist || track.folder || 'My Music', album: track.folder || 'My Music', artwork: track.thumb ? [{ src: track.thumb, sizes: track.kind === 'youtube' ? '480x360' : '320x320', type: 'image/jpeg' }] : [] }) : null;
+  navigator.mediaSession.metadata = track ? new MediaMetadata({ title: track.title, artist: track.artist || track.folder || 'My Music', album: track.folder || 'My Music', artwork: track.thumb ? [{ src: track.thumb, sizes: track.kind === 'youtube' && !track.thumbManual ? '480x360' : '512x512', type: 'image/jpeg' }] : [] }) : null;
 }
 function showArt(track) {
   const yt = track?.kind === 'youtube', vid = !yt && !!track && videoOn;
@@ -195,6 +195,7 @@ function removeTrack(trackId) {
   const track = tracks[idx]; if (currentId === trackId) stop();
   tracks.splice(idx, 1);
   if (track.kind === 'local') { URL.revokeObjectURL(track.url); dbDelete(track.id); }
+  else { const c = readCovers(); if (c[track.id]) { delete c[track.id]; try { localStorage.setItem(COVERS_KEY, JSON.stringify(c)); } catch {} } }
   saveState(); render();
 }
 // 表示中の一覧の中で入れ替える（他のフォルダの曲の位置は変えない）
@@ -295,6 +296,10 @@ function openTrackMenu(trackId) {
   if (t.id === currentId && Number.isFinite(engine.duration()) && engine.duration() > 0) rows.push(['長さ', formatTime(engine.duration())]);
   for (const [k, v] of rows) { const r = el('div', 'file-info-row'); r.append(el('span', '', k), el('strong', '', v)); info.append(r); }
   body.append(info);
+  body.append(el('div', 'sheet-label', 'ジャケット画像'));
+  item(t.thumbManual ? '🖼 画像を変更する（写真・ファイルから選ぶ）' : '🖼 画像を選んで設定する（写真・ファイルから選ぶ）', () => setCustomCover(t));
+  if (t.kind === 'local') item('🔄 ファイルから自動で取得し直す', () => t.thumbManual ? (confirm('手動で設定した画像を外して、ファイルに埋め込まれた画像を使いますか？') && clearCustomCover(t)) : refetchCover(t));
+  if (t.thumbManual && t.kind !== 'local') item('✕ 設定した画像を外す', () => clearCustomCover(t));
   body.append(el('div', 'sheet-label', '保存・変換'));
   if (t.kind === 'local') {
     item('📁 「ファイル」アプリに保存', () => exportTrack(t));
@@ -323,7 +328,7 @@ $('fileInput').addEventListener('change', async e => {
     const t = { id: uid(), title: file.name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file), kind: 'local', file, blob: file, name: file.name, media: mediaOf(file.type, file.name), size: file.size, folder: target };
     tracks.push(t); added.push(t);
   }
-  saveState(); render(); persistNew(added).then(() => { metaQueue.push(...added); runMetaQueue(); });
+  saveState(); render(); persistNew(added).then(() => enqueueMeta(added));
 });
 $('showUrl').addEventListener('click', () => { $('urlForm').hidden = !$('urlForm').hidden; if (!$('urlForm').hidden) $('urlInput').focus(); });
 $('urlForm').addEventListener('submit', e => {
@@ -407,45 +412,62 @@ if ('mediaSession' in navigator) {
   for (const [name, handler] of Object.entries(actions)) { try { navigator.mediaSession.setActionHandler(name, handler); } catch {} }
 }
 
-/* ---------- サムネイル・歌手名の取得 ---------- */
-const THUMB_PX = 320; const metaQueue = []; let metaBusy = false;
+/* ---------- ジャケット画像・歌手名の取得 ----------
+   対応：MP3（ID3v2.2／2.3／2.4 の APIC・PIC）、WAV（RIFFの「id3 」チャンク内のID3、LIST/INFOの歌手名）、
+   AIFF（「ID3 」チャンク）、M4A・MP4（covr）、動画は埋め込み画像がなければ映像の1コマ。
+   ファイル全体は読み込まず、必要な部分だけを切り出して読むので、大きなファイルでもメモリを使わない。
+   手動で設定した画像（thumbManual）は自動取得で上書きしない。 */
+const THUMB_PX = 512, META_VER = 2; const metaQueue = []; let metaBusy = false;
+const COVERS_KEY = 'my-music-covers-v1';   // YouTube・URLの曲に手動で設定した画像（端末内に保存）
+function enqueueMeta(list, opts = {}) { for (const t of list) if (!metaQueue.some(q => q.t === t)) metaQueue.push({ t, ...opts }); runMetaQueue(); }
 async function runMetaQueue() {
   if (metaBusy) return; metaBusy = true;
   while (metaQueue.length) {
-    const t = metaQueue.shift(); if (!tracks.includes(t) || !t.file) continue;
-    let meta = {}; try { meta = await readMeta(t); } catch {}
+    const { t, force = false, quiet = true } = metaQueue.shift();
+    const src = t.file || t.blob; if (!tracks.includes(t) || !src) { delete t.file; continue; }
+    let meta = {}; try { meta = await readMeta(src, t.name || src.name || '', { isVideo: t.media === 'video', url: t.url, frame: force || !t.thumb }); } catch {}
     delete t.file;
-    if (meta.thumb) t.thumb = meta.thumb; if (meta.artist) t.artist = meta.artist;
-    if (meta.thumb || meta.artist) { dbUpdate(t.id, { thumb: t.thumb || null, artist: t.artist || null }); render(); if (t.id === currentId) { showArt(t); updateMediaMeta(t); } }
+    const patch = { metaV: META_VER }; t.metaV = META_VER;
+    if (meta.artist && (!t.artist || force)) { t.artist = meta.artist; patch.artist = meta.artist; }
+    if (meta.thumb && !t.thumbManual) { t.thumb = meta.thumb; patch.thumb = meta.thumb; }
+    await dbUpdate(t.id, patch);
+    if (patch.thumb || patch.artist) { render(); if (t.id === currentId) { showArt(t); updateMediaMeta(t); updateMini(t); } }
+    if (!quiet) notify(meta.thumb ? (t.thumbManual ? '手動で設定した画像を使っています（自動取得の画像は使いません）' : 'ジャケット画像を取得しました') : 'このファイルにはジャケット画像が見つかりませんでした');
+    await new Promise(r => setTimeout(r, 30));   // 画面の操作を止めないよう少し待つ
   }
   metaBusy = false;
 }
-async function readMeta(t) {
-  const f = t.file; const name = f.name.toLowerCase();
-  const isVideo = /\.(mp4|m4v|mov)$/.test(name) || f.type.startsWith('video/');
+async function readMeta(f, fileName, { isVideo = false, url = null, frame = true } = {}) {
+  const name = (fileName || '').toLowerCase();
+  const h = await bytes(f, 0, 12); const id = (a, b) => String.fromCharCode(...h.slice(a, b));
   let tag = null;
-  if (/\.mp3$/.test(name) || f.type === 'audio/mpeg') tag = await id3Tag(f);
-  else if (/\.(m4a|mp4|m4v|mov|aac)$/.test(name) || /mp4|m4a|quicktime/.test(f.type)) tag = await mp4Tag(f);
+  if (id(0, 3) === 'ID3') tag = await id3Tag(f, 0);
+  else if (id(0, 4) === 'RIFF' && id(8, 12) === 'WAVE') tag = await riffTag(f, false);
+  else if (id(0, 4) === 'FORM' && /^AIF[FC]$/.test(id(8, 12))) tag = await riffTag(f, true);
+  else if (id(4, 8) === 'ftyp' || /\.(m4a|mp4|m4v|mov|aac)$/.test(name) || /mp4|m4a|quicktime/.test(f.type || '')) tag = await mp4Tag(f).catch(() => null);
+  if (!tag?.art && f.size > 128) tag = { ...(tag || {}), ...(await id3Footer(f)) };   // ファイル末尾にID3を置く形式
   const out = { artist: tag?.artist || null, thumb: null };
   if (tag?.art) { const u = URL.createObjectURL(tag.art); try { out.thumb = await imageThumb(u); } catch {} finally { URL.revokeObjectURL(u); } }
-  if (!out.thumb && isVideo) out.thumb = await videoThumb(t.url);
+  if (!out.thumb && isVideo && frame) out.thumb = await videoThumb(url || URL.createObjectURL(f), !url);
   return out;
 }
-function coverCrop(src, w, h) { const c = document.createElement('canvas'); c.width = c.height = THUMB_PX; const s = Math.min(w, h); c.getContext('2d').drawImage(src, (w - s) / 2, (h - s) / 2, s, s, 0, 0, THUMB_PX, THUMB_PX); return c.toDataURL('image/jpeg', 0.82); }
+function coverCrop(src, w, h, px = THUMB_PX) { const c = document.createElement('canvas'); c.width = c.height = px; const s = Math.min(w, h); c.getContext('2d').drawImage(src, (w - s) / 2, (h - s) / 2, s, s, 0, 0, px, px); return c.toDataURL('image/jpeg', 0.85); }
 function imageThumb(url) { return new Promise((res, rej) => { const img = new Image(); img.onload = () => { try { res(coverCrop(img, img.naturalWidth, img.naturalHeight)); } catch (e) { rej(e); } }; img.onerror = rej; img.src = url; }); }
-function videoThumb(url) {
+function videoThumb(url, revoke = false) {
   return new Promise(res => {
     const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.setAttribute('muted', ''); v.preload = 'auto';
-    let done = false; const fin = r => { if (done) return; done = true; clearTimeout(timer); v.removeAttribute('src'); v.load(); res(r); };
-    const timer = setTimeout(() => fin(null), 10000);
+    let done = false; const fin = r => { if (done) return; done = true; clearTimeout(timer); v.removeAttribute('src'); v.load(); if (revoke) URL.revokeObjectURL(url); res(r); };
+    const timer = setTimeout(() => fin(null), 15000);
+    const grab = () => setTimeout(() => { try { fin(v.videoWidth ? coverCrop(v, v.videoWidth, v.videoHeight) : null); } catch { fin(null); } }, 200);
     v.addEventListener('loadedmetadata', () => { const d = v.duration; v.currentTime = Number.isFinite(d) && d > 0 ? Math.min(d * 0.1, 5) : 0.5; });
-    v.addEventListener('seeked', () => { setTimeout(() => { try { fin(v.videoWidth ? coverCrop(v, v.videoWidth, v.videoHeight) : null); } catch { fin(null); } }, 150); });
-    v.addEventListener('error', () => fin(null)); v.src = url;
+    v.addEventListener('seeked', grab, { once: true });
+    v.addEventListener('error', () => fin(null)); v.src = url; v.load();
   });
 }
 async function bytes(f, a, b) { return new Uint8Array(await f.slice(a, b).arrayBuffer()); }
 const ss = (b, i) => (b[i] & 127) << 21 | (b[i + 1] & 127) << 14 | (b[i + 2] & 127) << 7 | (b[i + 3] & 127);
 const be32 = (b, i) => ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
+const le32 = (b, i) => (b[i] | b[i + 1] << 8 | b[i + 2] << 16 | (b[i + 3] << 24 >>> 0)) >>> 0;
 function decodeText(enc, b) {
   try {
     if (enc === 0) return new TextDecoder('latin1').decode(b);
@@ -454,27 +476,84 @@ function decodeText(enc, b) {
     return new TextDecoder('utf-8').decode(b);
   } catch { return ''; }
 }
-async function id3Tag(f) {
-  const h = await bytes(f, 0, 10); if (h[0] !== 73 || h[1] !== 68 || h[2] !== 51) return null;
-  const ver = h[3], flags = h[5], size = ss(h, 6); let b = await bytes(f, 10, 10 + size);
-  if (ver < 4 && (flags & 128)) { const o = []; for (let i = 0; i < b.length; i++) { o.push(b[i]); if (b[i] === 255 && b[i + 1] === 0) i++; } b = Uint8Array.from(o); }
-  let p = 0; if (flags & 64) p = ver === 3 ? be32(b, 0) + 4 : ss(b, 0);
-  const hl = ver === 2 ? 6 : 10; const out = {};
+const unsync = b => { const o = new Uint8Array(b.length); let n = 0; for (let i = 0; i < b.length; i++) { o[n++] = b[i]; if (b[i] === 255 && b[i + 1] === 0) i++; } return o.slice(0, n); };
+// 画像の中身を見て形式を判定（タグに書かれた形式名が間違っていても表示できるように）
+function imageType(b, fallback) {
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'image/gif';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57) return 'image/webp';
+  if (b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp';
+  return /^image\/(jpe?g|png|gif|webp|bmp)$/i.test(fallback || '') ? fallback.replace(/jpg$/i, 'jpeg') : null;
+}
+// ID3v2.2／2.3／2.4（base はファイル内でタグが始まる位置）
+async function id3Tag(f, base) {
+  const h = await bytes(f, base, base + 10); if (h[0] !== 73 || h[1] !== 68 || h[2] !== 51) return null;
+  const ver = h[3], flags = h[5], size = ss(h, 6); if (ver < 2 || ver > 4) return null;
+  let b = await bytes(f, base + 10, base + 10 + size);
+  if (ver < 4 && (flags & 128)) b = unsync(b);   // 2.2／2.3はタグ全体に非同期化がかかっている
+  let p = 0; if (flags & 64) p = ver === 3 ? be32(b, 0) + 4 : ver === 4 ? ss(b, 0) : 0;
+  const hl = ver === 2 ? 6 : 10, idLen = ver === 2 ? 3 : 4; const out = {}; let artBest = -1;
+  const validId = i => i + idLen <= b.length && /^[A-Z0-9]+$/.test(String.fromCharCode(...b.slice(i, i + idLen)));
   while (p + hl <= b.length) {
-    const fid = String.fromCharCode(...b.slice(p, p + (ver === 2 ? 3 : 4))); if (!/^[A-Z0-9]+$/.test(fid)) break;
-    const fs = ver === 2 ? (b[p + 3] << 16 | b[p + 4] << 8 | b[p + 5]) : ver === 4 ? ss(b, p + 4) : be32(b, p + 4);
-    const s = p + hl, e = Math.min(s + fs, b.length); if (fs <= 0) break;
-    if ((fid === 'TPE1' || fid === 'TP1') && !out.artist) out.artist = decodeText(b[s], b.slice(s + 1, e)).replace(/\0/g, ' ').trim() || undefined;
-    if ((fid === 'APIC' || fid === 'PIC') && !out.art) {
-      const enc = b[s]; let q = s + 1, mime = 'image/jpeg';
-      if (fid === 'PIC') { if (String.fromCharCode(...b.slice(q, q + 3)).toLowerCase() === 'png') mime = 'image/png'; q += 3; }
-      else { let m = q; while (m < e && b[m] !== 0) m++; const mt = String.fromCharCode(...b.slice(q, m)); if (mt) mime = mt.includes('/') ? mt : 'image/' + mt.toLowerCase(); q = m + 1; }
-      q++;
-      if (enc === 1 || enc === 2) { while (q + 1 < e && !(b[q] === 0 && b[q + 1] === 0)) q += 2; q += 2; } else { while (q < e && b[q] !== 0) q++; q++; }
-      if (q < e) out.art = new Blob([b.slice(q, e)], { type: mime });
+    if (!validId(p)) break;
+    const fid = String.fromCharCode(...b.slice(p, p + idLen));
+    let fs = ver === 2 ? (b[p + 3] << 16 | b[p + 4] << 8 | b[p + 5]) : ver === 4 ? ss(b, p + 4) : be32(b, p + 4);
+    // 2.4でも、サイズを2.3の書き方（同期安全整数でない）で書くソフトがあるので補正
+    if (ver === 4 && fs > 127) {
+      const ok = n => { const q = p + hl + n; return q === b.length || (q < b.length && (b[q] === 0 || validId(q))); };
+      const alt = be32(b, p + 4); if (!ok(fs) && ok(alt)) fs = alt;
     }
-    p = s + fs;
+    if (fs <= 0) break;
+    const s = p + hl, e = Math.min(s + fs, b.length); p = s + fs;
+    let d = b.subarray(s, e);
+    if (ver >= 3) {
+      const fl = b[s - 1];   // フレームの書式フラグ
+      if (ver === 3) { if (fl & 0xc0) continue; if (fl & 0x20) d = d.subarray(1); }               // 圧縮・暗号化は読まない／グループID
+      else { if (fl & 0x0c) continue; if (fl & 0x40) d = d.subarray(1); if (fl & 0x01) d = d.subarray(4); if ((fl & 0x02) || (flags & 128)) d = unsync(d); }
+    }
+    if (!d.length) continue;
+    if ((fid === 'TPE1' || fid === 'TP1' || fid === 'TPE2' || fid === 'TP2') && (!out.artist || fid === 'TPE1' || fid === 'TP1')) {
+      const a = decodeText(d[0], d.subarray(1)).replace(/\0+$/, '').replace(/\0/g, ' / ').trim(); if (a) out.artist = a;
+    }
+    if (fid === 'APIC' || fid === 'PIC') {
+      const enc = d[0]; let q = 1, mime = '';
+      if (fid === 'PIC') { mime = 'image/' + String.fromCharCode(...d.subarray(1, 4)).toLowerCase(); q = 4; }
+      else { let m = q; while (m < d.length && d[m] !== 0) m++; mime = String.fromCharCode(...d.subarray(q, m)).trim().toLowerCase(); if (mime && !mime.includes('/')) mime = 'image/' + mime; q = m + 1; }
+      const ptype = d[q]; q++;
+      if (enc === 1 || enc === 2) { while (q + 1 < d.length && !(d[q] === 0 && d[q + 1] === 0)) q += 2; q += 2; } else { while (q < d.length && d[q] !== 0) q++; q++; }
+      const img = d.subarray(q); const type = imageType(img, mime);
+      if (img.length > 16 && type) {
+        const rank = ptype === 3 ? 2 : ptype === 0 ? 1 : 0;   // 表紙（3）＞その他（0）＞それ以外
+        if (rank > artBest) { out.art = new Blob([img.slice()], { type }); artBest = rank; }
+      }
+    }
   }
+  return out;
+}
+// ファイル末尾のID3v2（フッター「3DI」付き）
+async function id3Footer(f) {
+  try {
+    let end = f.size; const t1 = await bytes(f, end - 128, end - 125); if (String.fromCharCode(...t1) === 'TAG') end -= 128;
+    const ft = await bytes(f, end - 10, end); if (ft[0] !== 0x33 || ft[1] !== 0x44 || ft[2] !== 0x49) return {};
+    return (await id3Tag(f, end - 20 - ss(ft, 6))) || {};
+  } catch { return {}; }
+}
+// WAV（RIFF・リトルエンディアン）とAIFF（FORM・ビッグエンディアン）のチャンクをたどる
+async function riffTag(f, bigEndian) {
+  const out = {}; let p = 12;
+  for (let n = 0; n < 4096 && p + 8 <= f.size; n++) {
+    const h = await bytes(f, p, p + 12); const cid = String.fromCharCode(...h.slice(0, 4));
+    const size = bigEndian ? be32(h, 4) : le32(h, 4); const s = p + 8;
+    if (/^id3 $/i.test(cid) || cid === 'ID32') { const t = await id3Tag(f, s); if (t) { if (t.art) out.art = t.art; if (t.artist && !out.artist) out.artist = t.artist; } }
+    else if (!bigEndian && cid === 'LIST' && String.fromCharCode(...h.slice(8, 12)) === 'INFO' && size < 1e6) {
+      const b = await bytes(f, s + 4, s + size); let q = 0;
+      while (q + 8 <= b.length) { const k = String.fromCharCode(...b.slice(q, q + 4)), l = le32(b, q + 4); if (k === 'IART' && !out.artist) { let v = b.subarray(q + 8, q + 8 + l); const z = v.indexOf(0); if (z >= 0) v = v.subarray(0, z); out.artist = new TextDecoder('utf-8').decode(v).trim() || undefined; } q += 8 + l + (l & 1); }
+    }
+    if (!Number.isFinite(size) || size < 0) break;
+    p = s + size + (size & 1);
+  }
+  if (!out.art) { const t = await id3Tag(f, 12).catch(() => null); if (t?.art) out.art = t.art; }   // ヘッダー直後にID3を置く変則的な形式
   return out;
 }
 async function atoms(f, start, end) {
@@ -489,7 +568,8 @@ async function atoms(f, start, end) {
 async function child(f, box, type, skip = 0) { if (!box) return null; return (await atoms(f, box.start + skip, box.end)).find(a => a.type === type) || null; }
 async function mp4Tag(f) {
   const top = await atoms(f, 0, f.size); const moov = top.find(a => a.type === 'moov');
-  const udta = await child(f, moov, 'udta'); const meta = await child(f, udta, 'meta'); if (!meta) return null;
+  const udta = await child(f, moov, 'udta'); let meta = await child(f, udta, 'meta');
+  if (!meta) meta = await child(f, moov, 'meta'); if (!meta) return null;
   const v = await bytes(f, meta.start, meta.start + 4);
   const ilst = await child(f, meta, 'ilst', (v[0] | v[1] | v[2] | v[3]) === 0 ? 4 : 0); if (!ilst) return null;
   const items = await atoms(f, ilst.start, ilst.end); const out = {};
@@ -497,10 +577,43 @@ async function mp4Tag(f) {
     if (it.type !== 'covr' && it.type !== '©ART' && it.type !== 'aART') continue;
     const data = await child(f, it, 'data'); if (!data) continue;
     const hd = await bytes(f, data.start, data.start + 8); const kind = be32(hd, 0) & 0xffffff;
-    if (it.type === 'covr' && !out.art) out.art = new Blob([await f.slice(data.start + 8, data.end).arrayBuffer()], { type: kind === 14 ? 'image/png' : 'image/jpeg' });
+    if (it.type === 'covr' && !out.art) { const img = await bytes(f, data.start + 8, data.end); const type = imageType(img, kind === 14 ? 'image/png' : 'image/jpeg'); if (type) out.art = new Blob([img], { type }); }
     else if (it.type !== 'covr' && (!out.artist || it.type === '©ART')) out.artist = new TextDecoder().decode(await bytes(f, data.start + 8, data.end)).trim() || out.artist;
   }
   return out;
+}
+
+/* ---------- ジャケット画像の手動設定・再取得 ---------- */
+function readCovers() { return readJSON(COVERS_KEY, {}) || {}; }
+function applyCustomCovers() { const c = readCovers(); for (const t of tracks) if (t.kind !== 'local' && c[t.id]) { t.thumb = c[t.id]; t.thumbManual = true; } }
+function pickImage() {
+  return new Promise(res => {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.hidden = true; document.body.append(inp);
+    inp.addEventListener('change', () => { res(inp.files?.[0] || null); inp.remove(); }, { once: true });
+    inp.click();
+  });
+}
+function refreshArt(t) { render(); if (t.id === currentId) { showArt(t); updateMediaMeta(t); updateMini(t); } }
+async function setCustomCover(t) {
+  const file = await pickImage(); if (!file) return;
+  const u = URL.createObjectURL(file); let thumb = null;
+  try { thumb = await imageThumb(u); } catch {} finally { URL.revokeObjectURL(u); }
+  if (!thumb) { notify('この画像は読み込めませんでした。JPEGかPNGの画像を選んでください'); return; }
+  t.thumb = thumb; t.thumbManual = true;
+  if (t.kind === 'local') await dbUpdate(t.id, { thumb, thumbManual: true });
+  else { const c = readCovers(); c[t.id] = thumb; try { localStorage.setItem(COVERS_KEY, JSON.stringify(c)); } catch { notify('画像を保存できませんでした（端末の空き容量を確認してください）'); return; } }
+  refreshArt(t); notify('ジャケット画像を設定しました');
+}
+async function clearCustomCover(t) {
+  t.thumbManual = false;
+  if (t.kind === 'local') { t.thumb = null; await dbUpdate(t.id, { thumb: null, thumbManual: false }); enqueueMeta([t], { force: true, quiet: false }); }
+  else { const c = readCovers(); delete c[t.id]; try { localStorage.setItem(COVERS_KEY, JSON.stringify(c)); } catch {} t.thumb = t.kind === 'youtube' ? ytThumb(t.ytId) : null; notify('設定した画像を外しました'); }
+  refreshArt(t);
+}
+function refetchCover(t) { if (t.kind !== 'local') return; notify('ファイルからジャケット画像を探しています…'); enqueueMeta([t], { force: true, quiet: false }); }
+function refetchAllCovers() {
+  const list = tracks.filter(t => t.kind === 'local' && !t.thumbManual); if (!list.length) { notify('取得し直す曲がありません'); return; }
+  notify(`${list.length} 件のジャケット画像を取得し直します（手動で設定した画像はそのままです）`); enqueueMeta(list, { force: true });
 }
 
 /* ---------- アプリ内保存（IndexedDB） ----------
@@ -564,7 +677,7 @@ async function loadLocal() {
         delete r.norm; delete r.gainDb; delete r.lufs; delete r.normSkipped;
         try { await dbPut(r); } catch {}
       }
-      tracks.push({ id: r.id, title: r.title, url: URL.createObjectURL(blob), blob, name: r.name || '', kind: 'local', media: mediaOf(r.type || blob.type, r.name), size: blob.size || 0, thumb: r.thumb || null, artist: r.artist || null});
+      tracks.push({ id: r.id, title: r.title, url: URL.createObjectURL(blob), blob, name: r.name || '', kind: 'local', media: mediaOf(r.type || blob.type, r.name), size: blob.size || 0, thumb: r.thumb || null, thumbManual: !!r.thumbManual, metaV: r.metaV || 0, artist: r.artist || null });
     } catch { failed++; }
     if (migrated && migrated % 3 === 0) { applySavedOrderAndFolders(); render(); }
   }
@@ -790,7 +903,7 @@ async function saveRemoteTrack(t) {
   // URL登録の曲を、同じ位置・同じフォルダのまま「保存済み」に置き換える
   Object.assign(t, { kind: 'local', url: URL.createObjectURL(blob), file, blob, name: fileName, media: mediaOf(blob.type, fileName), size: blob.size });
   saveState(); render();
-  await persistNew([t]); metaQueue.push(t); runMetaQueue(); showDiag();
+  await persistNew([t]); enqueueMeta([t]); showDiag();
 }
 // 取り出した音声などを、新しい曲としてライブラリに追加する
 async function addBlobToLibrary(blob, fileName, { title, folder = null, thumb = null, artist = null, after = null } = {}) {
@@ -869,7 +982,10 @@ async function showDiag() {
   lines.push(['オンライン状態', navigator.onLine ? '接続中' : 'オフライン（保存済みの曲・動画のみ再生できます）']);
   try { if (navigator.storage?.estimate) { const est = await navigator.storage.estimate(); lines.push(['使用容量', `${(est.usage / 1048576).toFixed(1)} MB / 上限 約 ${(est.quota / 1073741824).toFixed(1)} GB`]); } } catch {}
   try { if (navigator.storage?.persisted) lines.push(['削除からの保護', (await navigator.storage.persisted()) ? '有効' : '無効（空き容量が少ないとiOSが消すことがあります）']); } catch {}
+  const withArt = loc.filter(t => t.thumb).length, manual = tracks.filter(t => t.thumbManual).length;
+  lines.push(['ジャケット画像', `${withArt}/${loc.length} 件に画像あり（手動設定 ${manual} 件）`]);
   box.replaceChildren(...lines.map(([k, v]) => { const r = el('div', 'diag-row'); r.append(el('span', '', k), el('strong', '', v)); return r; }));
+  const rb = el('button', 'outline-action diag-btn', '🖼 ジャケット画像をすべて取得し直す'); rb.type = 'button'; rb.addEventListener('click', refetchAllCovers); box.append(rb);
   if (!standalone) box.append(el('p', 'diag-tip', 'ホーム画面のアプリとブラウザでは保存場所が別です。Claudeアプリ内などのブラウザで開くと、閉じたときに保存した曲が消える場合があります。Safariで開いて「共有 → ホーム画面に追加」したアプリから使ってください。'));
 }
 
@@ -877,7 +993,10 @@ async function init() {
   try { localStorage.removeItem('my-music-normalize-v1'); localStorage.removeItem('my-music-norm-working-v1'); } catch {}
   updateModeUI(); updatePipUI(); updateVolumeUI(); updateMini(null);
   loadRemote(); applySavedOrderAndFolders(); render(); updatePlay();
-  await loadLocal(); applySavedOrderAndFolders(); render();
+  applyCustomCovers();
+  await loadLocal(); applySavedOrderAndFolders(); applyCustomCovers(); render();
+  // 以前に登録した曲も、新しい読み取り方式でジャケット画像を1回だけ探し直す（手動設定した画像はそのまま・再登録は不要）
+  setTimeout(() => enqueueMeta(tracks.filter(t => t.kind === 'local' && !t.thumbManual && t.metaV !== META_VER)), 3000);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   showDiag();
 }

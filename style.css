@@ -121,3 +121,4 @@ body.mini-on #toast{bottom:calc(96px + env(safe-area-inset-bottom))}
 .mini-seek b{position:absolute;left:0;right:0;top:50%;transform:translateY(-38%);font-size:8.5px;font-weight:800;text-align:center;pointer-events:none}
 .mini-play{width:46px;height:46px;margin:0 2px}
 @media (max-width:360px){.mini-art{display:none}}
+.diag-btn{display:block;width:100%;margin:10px 0 2px}
