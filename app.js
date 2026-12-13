@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v21';
+const APP_VERSION = 'v22';
 /* =========================================================
    My Music — iPhone向け 個人用 音楽・動画プレーヤー（PWA）
    ========================================================= */
@@ -425,7 +425,9 @@ async function runMetaQueue() {
   while (metaQueue.length) {
     const { t, force = false, quiet = true } = metaQueue.shift();
     const src = t.file || t.blob; if (!tracks.includes(t) || !src) { delete t.file; continue; }
-    let meta = {}; try { meta = await readMeta(src, t.name || src.name || '', { isVideo: t.media === 'video', url: t.url, frame: force || !t.thumb }); } catch {}
+    // 動画の1コマを取り出す処理は、動画の再生中は行わない（iPhoneで再生が止まることがあるため）
+    if (t.media === 'video' && (force || !t.thumb)) { for (let i = 0; i < 600 && curTrack()?.media === 'video' && !engine.paused(); i++) await new Promise(r => setTimeout(r, 1000)); }
+    let meta = {}; try { meta = await readMeta(src, t.name || src.name || '', { isVideo: t.media === 'video', url: null, frame: force || !t.thumb }); } catch {}
     delete t.file;
     const patch = { metaV: META_VER }; t.metaV = META_VER;
     if (meta.artist && (!t.artist || force)) { t.artist = meta.artist; patch.artist = meta.artist; }
@@ -620,28 +622,32 @@ function refetchAllCovers() {
    曲データは Blob（ファイル）として保存する。iPhoneのSafariでは Blob はディスク上のファイルとして
    扱われ、読み込み時にメモリへ展開されないため、曲数が多くても起動時に落ちにくい。
    v7以前は ArrayBuffer で保存していたので、起動時に1曲ずつ Blob 形式へ変換する。 */
-const DB_NAME = 'my-music-db', DB_STORE = 'tracks'; let dbPromise = null;
+const DB_NAME = 'my-music-db', DB_STORE = 'tracks', META_STORE = 'meta'; let dbPromise = null;
+// 曲名・ジャケット画像・歌手名は、曲データとは別の「meta」に保存する。
+// （曲データの入った記録を書き直すと、iPhoneでは再生中の動画・曲が読めなくなることがあるため）
 function db() {
   if (!dbPromise) dbPromise = new Promise((res, rej) => {
-    const r = indexedDB.open(DB_NAME, 1);
-    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains(DB_STORE)) r.result.createObjectStore(DB_STORE, { keyPath: 'id' }); };
+    const r = indexedDB.open(DB_NAME, 2);
+    r.onupgradeneeded = () => { for (const n of [DB_STORE, META_STORE]) if (!r.result.objectStoreNames.contains(n)) r.result.createObjectStore(n, { keyPath: 'id' }); };
     r.onsuccess = () => { const d = r.result; d.onversionchange = () => { d.close(); dbPromise = null; }; d.onclose = () => { dbPromise = null; }; res(d); };
     r.onerror = () => { dbPromise = null; rej(r.error); };
     r.onblocked = () => { dbPromise = null; rej(new Error('blocked')); };
   });
   return dbPromise;
 }
-async function dbTxOnce(mode, fn) { const d = await db(); return new Promise((res, rej) => { const tx = d.transaction(DB_STORE, mode); const st = tx.objectStore(DB_STORE); let out; const r = fn(st); if (r) r.onsuccess = () => { out = r.result; }; tx.oncomplete = () => res(out); tx.onerror = tx.onabort = () => rej(tx.error || new Error('abort')); }); }
+async function dbTxOnce(mode, fn, store = DB_STORE) { const d = await db(); return new Promise((res, rej) => { const tx = d.transaction(store, mode); const st = tx.objectStore(store); let out; const r = fn(st); if (r) r.onsuccess = () => { out = r.result; }; tx.oncomplete = () => res(out); tx.onerror = tx.onabort = () => rej(tx.error || new Error('abort')); }); }
 // iOSでは再起動直後などに接続が切れていることがあるため、失敗したら接続し直して1回だけ再試行
-async function dbTx(mode, fn) { try { return await dbTxOnce(mode, fn); } catch (e) { try { (await dbPromise)?.close(); } catch {} dbPromise = null; await new Promise(r => setTimeout(r, 300)); return dbTxOnce(mode, fn); } }
+async function dbTx(mode, fn, store) { try { return await dbTxOnce(mode, fn, store); } catch (e) { try { (await dbPromise)?.close(); } catch {} dbPromise = null; await new Promise(r => setTimeout(r, 300)); return dbTxOnce(mode, fn, store); } }
 const dbPut = rec => dbTx('readwrite', st => st.put(rec));
 const dbGet = id => dbTx('readonly', st => st.get(id));
-const dbDelete = id => dbTx('readwrite', st => st.delete(id)).catch(() => {});
-const dbClear = () => dbTx('readwrite', st => st.clear()).catch(() => {});
+const dbDelete = id => Promise.all([dbTx('readwrite', st => st.delete(id)), dbTx('readwrite', st => st.delete(id), META_STORE)]).catch(() => {});
+const dbClear = () => Promise.all([dbTx('readwrite', st => st.clear()), dbTx('readwrite', st => st.clear(), META_STORE)]).catch(() => {});
+const metaAll = () => dbTx('readonly', st => st.getAll(), META_STORE).catch(() => []);
 const dbKeys = () => dbTx('readonly', st => st.getAllKeys());
 // 曲名などを書き換えるときは、曲データに形式（MIMEタイプ）を付け直してから保存する
 // （iPhoneでは保存し直したデータの形式が消えることがあり、形式のないデータは再生できないため）
-async function dbUpdate(id, patch) { try { await dbTx('readwrite', st => { const g = st.get(id); g.onsuccess = () => { if (g.result) { const rec = Object.assign(g.result, patch); if (rec.data instanceof Blob) { rec.data = typedBlob(rec); rec.type = rec.type || rec.data.type; } st.put(rec); } }; return null; }); } catch {} }
+// 曲名・画像などの変更は「meta」にだけ書く（曲データの記録には触れない）
+async function dbUpdate(id, patch) { try { await dbTx('readwrite', st => { const g = st.get(id); g.onsuccess = () => { st.put(Object.assign(g.result || { id }, patch)); }; return null; }, META_STORE); } catch {} }
 // 保存データに必ず形式を付ける（slice はデータをコピーせずに形式だけ付け替える）
 function typedBlob(r) { const type = r.type || r.data.type || guessType(r); return (!type || r.data.type === type) ? r.data : r.data.slice(0, r.data.size, type); }
 function guessType(r) { return r.type || (/\.mp3$/i.test(r.name || '') ? 'audio/mpeg' : /\.(mp4|m4v)$/i.test(r.name || '') ? 'video/mp4' : /\.mov$/i.test(r.name || '') ? 'video/quicktime' : /\.m4a$/i.test(r.name || '') ? 'audio/mp4' : /\.wav$/i.test(r.name || '') ? 'audio/wav' : ''); }
@@ -660,6 +666,7 @@ async function loadLocal() {
   try { keys = await dbKeys() || []; }
   catch (e) { notify('保存した曲を読み込めませんでした（' + (e?.name || 'エラー') + '）。アプリを開き直してください'); return; }
   let failed = 0, migrated = 0, repaired = 0;
+  const metaMap = new Map((await metaAll() || []).map(m => [m.id, m]));
   for (const key of keys) {   // 1曲ずつ読む（まとめて読むとiPhoneのメモリが足りなくなる）
     try {
       let r = await dbGet(key); if (!r) continue;
@@ -668,6 +675,7 @@ async function loadLocal() {
         await dbPut(r); migrated++; r = await dbGet(key); if (!r) continue;
       }
       if (tracks.some(t => t.id === r.id)) continue;
+      const mm = metaMap.get(r.id); if (mm) { const { id, ...rest } = mm; Object.assign(r, rest); }
       const blob = typedBlob(r);
       if (blob !== r.data) {   // 形式が消えていたデータを修復して保存し直す
         r.data = blob; r.type = r.type || blob.type;
